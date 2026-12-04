@@ -1,3 +1,4 @@
+use lifeui_api::pinned::Pinned;
 use lifeui_api::{
     store,
     util::{Reply, json_reply},
@@ -38,7 +39,7 @@ async fn handler(_req: Request) -> Reply {
             return json_reply(503, json!({ "ok": false, "stage": stage, "reason": reason, "hint": hint, "network": network, "elapsed_ms": elapsed() }));
         }
     };
-    match sqlx::query_scalar::<_, i32>("SELECT 1").persistent(false).fetch_one(pool).await {
+    match sqlx::query_scalar::<_, i32>("SELECT 1").persistent(false).fetch_one(Pinned(pool)).await {
         Ok(_) => json_reply(200, json!({ "ok": true, "stage": "done", "elapsed_ms": elapsed() })),
         Err(e) => {
             eprintln!("db_ping query failed: {e}");

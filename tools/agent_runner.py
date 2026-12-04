@@ -72,7 +72,8 @@ trip, deadline, "dentist Friday 15:00"), add "event" to that reply: {"class": "A
 weekday list: "Friday" means the NEXT Friday (today if today is Friday and the time is still ahead). Use status "needs_answer" \
 and say in the reply what you prepared (weekday, date, time) and that the owner adds it with the Add button. If the date is \
 unclear, ask instead and send no "event". A question (what is on this week, ...) is answered in the reply, never with an "event". \
-Any other change (edit or delete an event, a task, ...): say plainly that you cannot \
+A request that repeats ("every week", "every Wednesday") is still ONE reply with ONE "event" on its FIRST date: \
+the app adds the repetition itself. Any other change (edit or delete an event, a task, ...): say plainly that you cannot \
 change things and describe what the owner should do, using status "needs_answer".
 
 Write in plain, concise English. Use short paragraphs or "- " bullets, no markdown headings, no tables. Mention dates as weekday + day. \
@@ -279,6 +280,49 @@ def local_now() -> dt.datetime:
         return dt.datetime.now(dt.timezone.utc)
 
 
+# "every week" requests. The code, not the model, decides this: the proposal's "weeks" is how many times it happens.
+DEFAULT_WEEKS, MAX_WEEKS = 12, 52  # 12 when the owner names no end; MAX mirrors src/agent.rs
+_DAY = "(?:" + "|".join(n for names in DAY_WORDS for n in names) + ")"
+WEEKLY = re.compile(
+    rf"\b(?:weekly|(?:every|each) (?:week|{_DAY})|{_DAY.replace('(?:', '(?:', 1)}s\b(?!-)|semanal(?:mente)?|(?:cada|todas as) semanas?"
+    rf"|(?:todas as|todos os|todas|todos|toda a|todo o|toda|todo|cada) {_DAY}s?)\b"
+)
+OTHER_REPEAT = re.compile(r"\b(?:every other|every \d+|every two|daily|monthly|yearly|every (?:day|month|year)|quinzenal(?:mente)?|di[aá]ri[ao](?:mente)?|mensal(?:mente)?"
+                          r"|todos os (?:dias|meses|anos)|cada (?:dia|m[eê]s|ano)|de \d+ em \d+)\b")
+MONTH_WORDS = [("january", "janeiro"), ("february", "fevereiro"), ("march", "março"), ("april", "abril"), ("may", "maio"), ("june", "junho"),
+               ("july", "julho"), ("august", "agosto"), ("september", "setembro"), ("october", "outubro"), ("november", "novembro"), ("december", "dezembro")]
+
+
+def end_date(owner_text: str, first: dt.date) -> dt.date | None:
+    """"until 18 December" / "até 18 de dezembro" / "until 18/12": the next such day on or after the first one."""
+    m = re.search(r"\b(?:until|till|up to|até)\s+(?:ao?\s+|dia\s+|the\s+)*(\d{1,2})(?:st|nd|rd|th)?(?:\s*/\s*(\d{1,2})|\s+(?:de\s+|of\s+)?([a-zç]+))", owner_text.lower())
+    if not m:
+        return None
+    month = int(m[2]) if m[2] else next((i for i, names in enumerate(MONTH_WORDS, 1) if any(n == m[3] or n[:3] == m[3] for n in names)), 0)
+    for year in (first.year, first.year + 1):
+        try:
+            day = dt.date(year, month, int(m[1]))
+        except ValueError:
+            return None
+        if day >= first:
+            return day
+    return None
+
+
+def said_weeks(owner_text: str, first: dt.date) -> int | None:
+    """How many weekly occurrences the owner asked for, or None when the request does not repeat every week."""
+    text = owner_text.lower()
+    if OTHER_REPEAT.search(text) or not WEEKLY.search(text):
+        return None
+    count = re.search(r"\b(?:for|durante|por)\s+(\d{1,2})\s+(?:weeks|semanas)\b|\b(\d{1,2})\s+(?:times|vezes)\b", text)
+    if count:
+        weeks = int(count[1] or count[2])
+    else:
+        end = end_date(text, first)
+        weeks = (end - first).days // 7 + 1 if end else DEFAULT_WEEKS
+    return min(weeks, MAX_WEEKS) if weeks > 1 else None
+
+
 def said_day(owner_text: str, today: dt.date) -> dt.date | None:
     """The day the owner named with a relative word (today, tomorrow, one weekday), worked out by the code, because
     local models get weekday arithmetic wrong. None when the text has an explicit date or no clear day word."""
@@ -287,7 +331,7 @@ def said_day(owner_text: str, today: dt.date) -> dt.date | None:
         return today + dt.timedelta(days=1)
     if "today" in words or "hoje" in words or "tonight" in words:
         return today
-    named = {i for i, names in enumerate(DAY_WORDS) if any(n in words for n in names)}
+    named = {i for i, names in enumerate(DAY_WORDS) if any(n in words or f"{n}s" in words for n in names)}
     if len(named) != 1:
         return None
     ahead = (named.pop() - today.weekday()) % 7
@@ -310,8 +354,12 @@ def clean_proposal(raw, owner_text: str = "", today: dt.date | None = None) -> d
         return None
     if not name:
         return None
-    meant = said_day(owner_text, today or local_now().date())
-    if meant and day != meant and not (day.weekday() == meant.weekday() and day > meant and not re.search(r"\b(today|tomorrow|hoje|amanh)", owner_text.lower())):
+    low = owner_text.lower()
+    # the end of a repetition ("until Friday 18...") is not the day it starts
+    meant = said_day(re.split(r"\b(?:until|till|até)\b", low)[0], today or local_now().date())
+    # a later date on the named weekday is kept ("Friday next week"), but a repetition starts at the first one unless the owner says from when
+    later_ok = not re.search(r"\b(today|tomorrow|hoje|amanh)", low) and (not WEEKLY.search(low) or bool(re.search(r"\b(starting|from|a partir|começa)", low)))
+    if meant and day != meant and not (day.weekday() == meant.weekday() and day > meant and later_ok):
         date = meant.isoformat()
     klass = raw.get("class") if raw.get("class") in PROPOSAL_CLASSES else "Event"
     out = {"class": klass, "name": name, "date": date}
@@ -323,6 +371,9 @@ def clean_proposal(raw, owner_text: str = "", today: dt.date | None = None) -> d
     description = str(raw.get("description") or "").strip()[:PROPOSAL_DESCRIPTION_MAX]
     if description:
         out["description"] = description
+    weeks = said_weeks(owner_text, dt.date.fromisoformat(date))
+    if weeks:
+        out["weeks"] = weeks
     return out
 
 
@@ -391,7 +442,12 @@ def validate_answer(answer: dict, inbox_ids: set[str], texts: dict[str, str] | N
             status = "needs_answer"
             day = dt.date.fromisoformat(proposal["date"])
             when = f"{day:%A} {day.day} {day:%B %Y}" + (f" at {proposal['time']}" if proposal.get("time") else " (whole day)")
+            if proposal.get("weeks"):
+                last = day + dt.timedelta(weeks=proposal["weeks"] - 1)
+                when += f", then every week: {proposal['weeks']} times in total, the last on {last.day} {last:%B %Y}"
             text = f"I prepared \"{proposal['name']}\" for {when}. Press Add to put it in your calendar, or Edit to change it first."
+            if OTHER_REPEAT.search((texts or {}).get(item["id"], "").lower()):
+                text += " I can only repeat weekly, so this is a single event."
         if text:
             replies[item["id"]] = (status, text, proposal)
     return title, body, replies
@@ -697,6 +753,15 @@ def selftest() -> int:
         passed, failed = (passed + 1, failed) if ok else (passed, failed + 1)
         print(("PASS " if ok else "FAIL ") + name)
 
+    thu = dt.date(2026, 12, 3)
+    ask = lambda text, date="2026-12-08": clean_proposal({"class": "Meeting", "name": "x", "date": date, "time": "17:00"}, text, thu)
+    for text, day, weeks in (("Add team sync every Wednesday at 17:00", "2026-12-09", 12), ("Class on Mondays at 10 until 21 December", "2026-12-07", 3),
+                             ("Aula todas as quartas às 17:00 até 23 de dezembro", "2026-12-09", 3), ("Gym weekly on Friday for 5 weeks", "2026-12-04", 5),
+                             ("Reunião toda a segunda-feira", "2026-12-07", 12)):
+        got = ask(text)
+        check((got["date"], got.get("weeks")) == (day, weeks), f"weekly request {text!r}: {got['date']} x{got.get('weeks')}")
+    for text in ("Dentist Wednesday at 17:00", "Call every day", "Meeting every other week", "Reunião quarta-feira"):
+        check("weeks" not in ask(text), f"not a weekly request: {text!r}")
     check(extract_json('Here:\n```json\n{"a": {"b": "}"}, "c": 1}\n```')["c"] == 1, "JSON is found inside fences and braces inside strings are handled")
     check(_raises(lambda: extract_json("no json here")), "an answer without JSON raises")
     check(_raises(lambda: extract_json('{"a": 1')), "an incomplete object raises")

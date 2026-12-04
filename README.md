@@ -107,6 +107,8 @@ The **Vault** (critical information) was removed (migration `0006` drops `critic
 | `logout` | a live session ends (a forged cookie is not an event) |
 | `event_create` | a fact is written; the row is written **in the same transaction**, so a write and its record commit or roll back together |
 | `critical_create`, `critical_read` | the removed Vault (kept so older rows stay valid) |
+| `task_create` | the owner adds a to-do in the app (`POST /api/entities` with `{"action": "create", "name", ...}`; stored as a Task with origin `app`, so imports leave it alone) |
+| `item_delete`, `item_restore` | the owner deletes (hides) or restores an event or to-do. Soft delete: a row in `lifeui.deleted_items` (by IRI, so imports can't undo it), nothing is removed from `events`/`entities`; `POST /api/events` or `/api/entities` with `{"action": "delete"\|"restore", "iri": ...}`, `?deleted=1` lists them |
 | `news_publish`, `news_item_update`, `agent_stay_awake`, `news_missing` | the home server publishes a briefing / the owner reads, saves or dismisses an item / "Stay awake tonight" changes / no daily briefing after 09:45 local time (once per day) |
 
 - **Append-only, enforced by the database:** triggers refuse `UPDATE`, `DELETE` and `TRUNCATE` (migration `0003`). The API has no way to write or change it.

@@ -9,6 +9,7 @@
 //! /api/runner. It is read-only: it can read a limited snapshot (`runner_context`), answer the inbox and post to the
 //! feed, and nothing else. Hand-written feed messages (origin 'manual') remain for testing.
 
+use crate::pinned::Pinned;
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::PgPool;
@@ -219,7 +220,7 @@ pub async fn create_message(pool: &PgPool, kind: &str, slot: &str, title: &str, 
     .bind(title)
     .bind(body)
     .persistent(false)
-    .fetch_one(pool)
+    .fetch_one(Pinned(pool))
     .await?;
     Ok(json(text))
 }
@@ -233,7 +234,7 @@ pub async fn list_inbox(pool: &PgPool, limit: i64) -> Result<Value, sqlx::Error>
     ))
     .bind(limit)
     .persistent(false)
-    .fetch_one(pool)
+    .fetch_one(Pinned(pool))
     .await?;
     Ok(json(text))
 }
@@ -247,7 +248,7 @@ pub async fn list_feed(pool: &PgPool, limit: i64) -> Result<Value, sqlx::Error> 
     )
     .bind(limit)
     .persistent(false)
-    .fetch_one(pool)
+    .fetch_one(Pinned(pool))
     .await?;
     Ok(json(text))
 }
@@ -261,7 +262,7 @@ pub async fn list_runs(pool: &PgPool, limit: i64) -> Result<Value, sqlx::Error> 
     )
     .bind(limit)
     .persistent(false)
-    .fetch_one(pool)
+    .fetch_one(Pinned(pool))
     .await?;
     Ok(json(text))
 }
@@ -272,7 +273,7 @@ pub async fn list_runs(pool: &PgPool, limit: i64) -> Result<Value, sqlx::Error> 
 pub async fn is_enabled(pool: &PgPool) -> Result<bool, sqlx::Error> {
     let on: Option<bool> = sqlx::query_scalar("SELECT enabled FROM lifeui.agent_settings WHERE id = 1")
         .persistent(false)
-        .fetch_optional(pool)
+        .fetch_optional(Pinned(pool))
         .await?;
     Ok(on.unwrap_or(false))
 }
@@ -301,7 +302,7 @@ pub async fn settings(pool: &PgPool) -> Result<Value, sqlx::Error> {
          FROM lifeui.agent_tokens t",
     )
     .persistent(false)
-    .fetch_one(pool)
+    .fetch_one(Pinned(pool))
     .await?;
     Ok(serde_json::json!({ "enabled": enabled, "tokens": json(text) }))
 }
@@ -407,6 +408,9 @@ pub struct EventProposal {
     pub time: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
+    /// a weekly repetition: how many times in total, the first on `date`
+    #[serde(default)]
+    pub weeks: Option<u32>,
 }
 
 /// Classes the agent may propose (money and measurements need numbers the owner should enter themselves).
@@ -443,6 +447,12 @@ fn validate_proposal(p: EventProposal, problems: &mut Vec<String>) -> Value {
     }
     if let Some(d) = description {
         out["description"] = Value::String(d);
+    }
+    if let Some(weeks) = p.weeks {
+        if !(2..=crate::domain::MAX_WEEKS).contains(&weeks) {
+            problems.push(format!("proposal.weeks must be from 2 to {}.", crate::domain::MAX_WEEKS));
+        }
+        out["weeks"] = weeks.into();
     }
     out
 }
@@ -549,7 +559,7 @@ pub async fn token_id_for(pool: &PgPool, token_hash: &str) -> Result<Option<Stri
     sqlx::query_scalar("UPDATE lifeui.agent_tokens SET last_used_at = now() WHERE token_hash = $1 AND revoked_at IS NULL RETURNING id::text")
         .bind(token_hash)
         .persistent(false)
-        .fetch_optional(pool)
+        .fetch_optional(Pinned(pool))
         .await
 }
 
@@ -638,7 +648,7 @@ pub async fn inbox_reply(pool: &PgPool, id: &str, status: &str, reply: &str, pro
     .bind(reply)
     .bind(proposal.map(|p| p.to_string()))
     .persistent(false)
-    .fetch_optional(pool)
+    .fetch_optional(Pinned(pool))
     .await?;
     text.map(json).ok_or(WriteError::Conflict)
 }
@@ -657,7 +667,7 @@ pub async fn agent_message(pool: &PgPool, run_id: &str, kind: &str, slot: &str, 
     .bind(title)
     .bind(body)
     .persistent(false)
-    .fetch_optional(pool)
+    .fetch_optional(Pinned(pool))
     .await?;
     text.map(json).ok_or(WriteError::Conflict)
 }
@@ -674,20 +684,20 @@ pub async fn runner_context(pool: &PgPool, run_id: &str) -> Result<Value, WriteE
     let running: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM lifeui.agent_runs WHERE id = $1::uuid AND status = 'running')")
         .bind(run_id)
         .persistent(false)
-        .fetch_one(pool)
+        .fetch_one(Pinned(pool))
         .await?;
     if !running {
         return Err(WriteError::Conflict);
     }
     let text: String = sqlx::query_scalar(
-        "SELECT jsonb_build_object(            'now', now(),            'events', coalesce((SELECT jsonb_agg(t.j ORDER BY t.k, t.id) FROM (                SELECT jsonb_build_object('class', regexp_replace(e.class_iri, '^.*#', ''), 'name', e.name,                       'description', left(e.description, $2), 'status', e.status,                       'when', COALESCE(e.occurred_at, e.started_at, e.occurred_on::timestamptz), 'ends', e.ended_at) AS j,                       COALESCE(e.occurred_at, e.started_at, e.occurred_on::timestamptz) AS k, e.id                FROM lifeui.events e                WHERE e.superseded_by IS NULL AND e.sensitivity IN ('Public', 'Personal')                  AND COALESCE(e.occurred_at, e.started_at, e.occurred_on::timestamptz) >= now() - interval '3 days'                  AND COALESCE(e.occurred_at, e.started_at, e.occurred_on::timestamptz) < now() + interval '14 days'                ORDER BY k LIMIT $3) t), '[]'::jsonb),            'tasks', coalesce((SELECT jsonb_agg(t.j ORDER BY t.due NULLS LAST, t.name) FROM (                SELECT jsonb_build_object('name', e.name, 'status', e.status, 'due', e.props->'dueDate', 'priority', e.props->'priority',                       'description', left(e.props->>'description', $2)) AS j, e.props->>'dueDate' AS due, e.name                FROM lifeui.entities e                WHERE e.class_iri LIKE '%#Task' AND e.sensitivity IN ('Public', 'Personal')                  AND coalesce(lower(e.status), '') NOT IN ('done', 'completed', 'cancelled', 'archived')                ORDER BY e.props->>'dueDate' NULLS LAST, e.name LIMIT $4) t), '[]'::jsonb)          )::text AS j WHERE $1::uuid IS NOT NULL",
+        "SELECT jsonb_build_object(            'now', now(),            'events', coalesce((SELECT jsonb_agg(t.j ORDER BY t.k, t.id) FROM (                SELECT jsonb_build_object('class', regexp_replace(e.class_iri, '^.*#', ''), 'name', e.name,                       'description', left(e.description, $2), 'status', e.status,                       'when', COALESCE(e.occurred_at, e.started_at, e.occurred_on::timestamptz), 'ends', e.ended_at) AS j,                       COALESCE(e.occurred_at, e.started_at, e.occurred_on::timestamptz) AS k, e.id                FROM lifeui.events e                WHERE e.superseded_by IS NULL AND e.sensitivity IN ('Public', 'Personal') AND NOT EXISTS (SELECT 1 FROM lifeui.deleted_items d WHERE d.iri = e.iri)                  AND COALESCE(e.occurred_at, e.started_at, e.occurred_on::timestamptz) >= now() - interval '3 days'                  AND COALESCE(e.occurred_at, e.started_at, e.occurred_on::timestamptz) < now() + interval '14 days'                ORDER BY k LIMIT $3) t), '[]'::jsonb),            'tasks', coalesce((SELECT jsonb_agg(t.j ORDER BY t.due NULLS LAST, t.name) FROM (                SELECT jsonb_build_object('name', e.name, 'status', e.status, 'due', e.props->'dueDate', 'priority', e.props->'priority',                       'description', left(e.props->>'description', $2)) AS j, e.props->>'dueDate' AS due, e.name                FROM lifeui.entities e                WHERE e.class_iri LIKE '%#Task' AND e.sensitivity IN ('Public', 'Personal') AND NOT EXISTS (SELECT 1 FROM lifeui.deleted_items d WHERE d.iri = e.iri)                  AND coalesce(lower(e.status), '') NOT IN ('done', 'completed', 'cancelled', 'archived')                ORDER BY e.props->>'dueDate' NULLS LAST, e.name LIMIT $4) t), '[]'::jsonb)          )::text AS j WHERE $1::uuid IS NOT NULL",
     )
     .bind(run_id)
     .bind(CONTEXT_TEXT_MAX)
     .bind(CONTEXT_EVENT_LIMIT)
     .bind(CONTEXT_TASK_LIMIT)
     .persistent(false)
-    .fetch_one(pool)
+    .fetch_one(Pinned(pool))
     .await?;
     Ok(json(text))
 }
@@ -776,6 +786,8 @@ mod tests {
         let RunnerValid::InboxReply { proposal: Some(p), .. } = ok else { panic!("proposal kept") };
         assert_eq!(p, serde_json::json!({"class": "Appointment", "name": "Dentist", "date": "2026-11-27", "time": "15:00"}));
         assert!(reply("needs_answer", r#"{"class":"Event","name":"All day","date":"2026-11-27"}"#).is_ok(), "time is optional");
+        assert!(reply("needs_answer", r#"{"class":"Event","name":"Class","date":"2026-11-27","weeks":12}"#).is_ok(), "weekly");
+        assert!(reply("needs_answer", r#"{"class":"Event","name":"Class","date":"2026-11-27","weeks":53}"#).is_err(), "too many weeks");
         assert!(reply("done", r#"{"class":"Event","name":"x","date":"2026-11-27"}"#).is_err(), "the owner still has to add it");
         for bad in [
             r#"{"class":"Transaction","name":"x","date":"2026-11-27"}"#,

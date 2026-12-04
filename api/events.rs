@@ -1,7 +1,7 @@
 use lifeui_api::{
     data::{self, EventFilter, WriteError},
     domain::{self, EVENT_CLASSES, EventInput, STATUSES},
-    shapes,
+    shapes, trash,
     util::{
         Reply, check_origin, client_ip, error_reply, json_reply, method_not_allowed, pool_or_reply, query_params, read_json_max,
         require_auth, server_error, validation_reply,
@@ -22,6 +22,8 @@ const MAX_BODY: usize = 64 * 1024;
 ///   GET  /api/events                 timeline, newest first. Filters: class, status, from, to (exclusive), limit (1-200, default 50),
 ///                                    include_superseded=1
 ///   GET  /api/events?id=<uuid>       one event
+///   GET  /api/events?deleted=1       only the deleted events (the Deleted list)
+///   POST /api/events                 {"action": "delete" | "restore", "iri": ...} hides / brings back an event (soft delete, audited)
 ///   POST /api/events                 create; with "supersedes": "<uuid>" it becomes a NEW VERSION of that event;
 ///                                    with "from_proposal": "<inbox id>" it is the Agent's proposed event, added by the owner
 /// Nothing is updated in place or deleted: the replaced version keeps its row and is linked through superseded_by.
@@ -84,8 +86,9 @@ async fn read(req: &Request, pool: &PgPool) -> Reply {
         return validation_reply(problems);
     }
     let include_superseded = params.get("include_superseded").is_some_and(|v| v == "1" || v == "true");
+    let deleted = params.get("deleted").is_some_and(|v| v == "1" || v == "true");
 
-    let filter = EventFilter { class, status, from, to, limit, include_superseded };
+    let filter = EventFilter { class, status, from, to, limit, include_superseded, deleted };
     match data::list_events(pool, &filter).await {
         Ok(events) => {
             let count = events.as_array().map_or(0, Vec::len);
@@ -100,9 +103,16 @@ async fn create(req: Request, pool: &PgPool) -> Reply {
         return reply;
     }
     let ip = client_ip(&req);
-    let input: EventInput = match read_json_max(req, MAX_BODY).await {
-        Ok(input) => input,
+    let body: serde_json::Value = match read_json_max(req, MAX_BODY).await {
+        Ok(body) => body,
         Err(message) => return error_reply(400, message),
+    };
+    if body.get("action").is_some() {
+        return trash::handle(pool, "event", body, ip.as_deref()).await;
+    }
+    let input: EventInput = match serde_json::from_value(body) {
+        Ok(input) => input,
+        Err(_) => return error_reply(400, "Request body must be valid JSON with the expected fields."),
     };
     let event = match domain::validate_event(input) {
         Ok(event) => event,

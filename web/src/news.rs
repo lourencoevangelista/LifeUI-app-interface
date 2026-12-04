@@ -293,12 +293,11 @@ fn ServerStatus(status: Value, stay_on: ReadSignal<bool>, busy: ReadSignal<bool>
 }
 
 #[component]
-pub fn NewsTab(set_screen: WriteSignal<String>, open_agent: Callback<()>) -> impl IntoView {
+pub fn NewsTab(set_screen: WriteSignal<String>) -> impl IntoView {
     let refresh = RwSignal::new(0u32);
     let date = RwSignal::new(String::new()); // "" = newest
     let kind = RwSignal::new("daily"); // daily | weekly
     let (briefing, set_briefing) = signal(Value::Null);
-    let (today, set_today) = signal(Value::Null);
     let (dates, set_dates) = signal(Vec::<String>::new());
     let (status, set_status) = signal(String::from(LOADING));
     let (problems, set_problems) = signal(Vec::<String>::new());
@@ -315,7 +314,6 @@ pub fn NewsTab(set_screen: WriteSignal<String>, open_agent: Callback<()>) -> imp
             let path = if wanted.is_empty() { format!("/api/news?type={k}") } else { format!("/api/news?type={k}&date={wanted}") };
             match api::get(&path).await {
                 Outcome::Ok(data) => {
-                    set_today.set(data["today"].clone());
                     set_dates.set(data["dates"].as_array().map(|a| a.iter().filter_map(|d| d.as_str().map(String::from)).collect()).unwrap_or_default());
                     set_stay_on.set(data["stay_awake"]["tonight"].as_bool().unwrap_or(false));
                     set_status.set(if data["briefing"].is_null() {
@@ -402,9 +400,6 @@ pub fn NewsTab(set_screen: WriteSignal<String>, open_agent: Callback<()>) -> imp
                         on:click=move |_| switch_kind(k)>{label}</button>
                 }).collect_view()}
             </div>
-            <Show when=move || !weekly() && date.get().is_empty()>
-                {move || view! { <TodayCard today=today.get() briefing=briefing.get() open_agent /> }}
-            </Show>
             <ListStatus status />
             <Problems messages=problems />
             <Show when=move || !briefing.get().is_null()>

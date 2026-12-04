@@ -111,6 +111,9 @@ export const AUDIT_ACTIONS = [
   "news_publish",
   "news_item_update",
   "news_missing",
+  "item_delete",
+  "item_restore",
+  "task_create",
 ] as const;
 
 /**
@@ -239,6 +242,23 @@ export const entityLinks = lifeui
       index("entity_links_object_idx").on(t.objectIri),
       index("entity_links_predicate_idx").on(t.predicate),
     ],
+  )
+  .enableRLS();
+
+/**
+ * Soft delete for events and tasks, keyed by IRI so it survives `tools/import_knowledge.py` (which re-creates
+ * every import entity row). A row here hides the item everywhere (timeline, calendar, to-dos, agent snapshot);
+ * deleting this row restores it. Nothing else is touched, so the append-only event history stays intact.
+ */
+export const deletedItems = lifeui
+  .table(
+    "deleted_items",
+    {
+      iri: text("iri").primaryKey(),
+      kind: text("kind").notNull(),
+      deletedAt: timestamp("deleted_at", { withTimezone: true }).notNull().defaultNow(),
+    },
+    (t) => [check("deleted_items_kind_check", inList("kind", ["event", "task"]))],
   )
   .enableRLS();
 

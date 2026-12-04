@@ -19,6 +19,8 @@ pub const EVENT_CLASSES: [&str; 9] =
 pub const STATUSES: [&str; 5] = ["Planned", "InProgress", "Completed", "Cancelled", "Blocked"];
 pub const SENSITIVITIES: [&str; 4] = ["Public", "Personal", "Sensitive", "Secret"];
 
+/// Most occurrences one weekly repetition can create.
+pub const MAX_WEEKS: u32 = 52;
 pub const MAX_NAME_CHARS: usize = 200;
 pub const MAX_DESCRIPTION_CHARS: usize = 2000;
 pub const MAX_PAYLOAD_BYTES: usize = 32 * 1024;
@@ -50,6 +52,10 @@ pub struct EventInput {
     /// event and the "added" mark on the proposal are written in one transaction, so a proposal is added only once.
     #[serde(default)]
     pub from_proposal: Option<String>,
+    /// A weekly repetition: when the LATER occurrences happen, in the same form as the first (instants with a time,
+    /// dates without). Each becomes its own event. The browser works them out, so the local hour survives clock changes.
+    #[serde(default)]
+    pub repeat: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -67,6 +73,7 @@ pub struct ValidEvent {
     pub payload: Value,
     pub supersedes: Option<String>,
     pub from_proposal: Option<String>,
+    pub repeat: Vec<String>,
 }
 
 /// Validate everything and return ALL problems at once (friendlier than one error per round trip).
@@ -117,6 +124,20 @@ pub fn validate_event(input: EventInput) -> Result<ValidEvent, Vec<String>> {
         }
     }
 
+    if !input.repeat.is_empty() {
+        if input.repeat.len() >= MAX_WEEKS as usize {
+            errors.push(format!("An event can repeat at most {MAX_WEEKS} times."));
+        }
+        let timed = occurred_at.is_some();
+        let ok = |t: &String| if timed { OffsetDateTime::parse(t, &Rfc3339).is_ok() } else { Date::parse(t, &Iso8601::DATE).is_ok() };
+        if started_at.is_some() || ended_at.is_some() || (!timed && occurred_on.is_none()) || !input.repeat.iter().all(ok) {
+            errors.push("repeat must list dates (or times) of the same form as the event's own.".into());
+        }
+        if input.supersedes.is_some() {
+            errors.push("A new version cannot repeat.".into());
+        }
+    }
+
     // class-specific SHACL shapes (stored in the payload)
     if errors.is_empty() || payload.is_object() {
         match class {
@@ -159,7 +180,57 @@ pub fn validate_event(input: EventInput) -> Result<ValidEvent, Vec<String>> {
         payload,
         supersedes: input.supersedes,
         from_proposal: input.from_proposal,
+        repeat: input.repeat,
     })
+}
+
+// ------------------------------------------------------------------------------------ tasks (to-dos added in the app)
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskInput {
+    /// always "create" (delete and restore are handled by `trash`)
+    pub action: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub due: Option<String>,
+    pub priority: Option<i64>,
+    pub sensitivity: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValidTask {
+    pub name: String,
+    pub sensitivity: String,
+    /// the literal properties, named as the importer names them (description, dueDate, priority)
+    pub props: Value,
+}
+
+/// Mirrors the SHACL TaskShape (date dueDate, integer priority 1-5); a new task always starts as Planned.
+pub fn validate_task(input: TaskInput) -> Result<ValidTask, Vec<String>> {
+    let mut errors = Vec::new();
+    let name = clean_text("name", &input.name, 1, MAX_NAME_CHARS, &mut errors);
+    let mut props = Map::new();
+    if let Some(description) = optional_text("description", input.description.as_deref(), MAX_DESCRIPTION_CHARS, &mut errors) {
+        props.insert("description".into(), description.into());
+    }
+    if let Some((due, _)) = parse_date("due", input.due, &mut errors) {
+        props.insert("dueDate".into(), due.into());
+    }
+    if let Some(priority) = input.priority {
+        if !(1..=5).contains(&priority) {
+            errors.push("priority must be a whole number from 1 to 5.".into());
+        }
+        props.insert("priority".into(), priority.into());
+    }
+    let sensitivity = input.sensitivity.unwrap_or_else(|| "Personal".into());
+    if !SENSITIVITIES.contains(&sensitivity.as_str()) {
+        errors.push(format!("sensitivity must be one of: {}.", SENSITIVITIES.join(", ")));
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    Ok(ValidTask { name, sensitivity, props: Value::Object(props) })
 }
 
 // ------------------------------------------------------------------------------------ small validators
@@ -272,6 +343,30 @@ pub fn is_uuid(text: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_task_needs_a_name_and_checks_due_date_and_priority() {
+        let task = |value: Value| validate_task(serde_json::from_value(value).unwrap());
+        let full = task(json!({"action": "create", "name": " Buy milk ", "due": "2026-12-04", "priority": 2})).unwrap();
+        assert_eq!((full.name.as_str(), full.sensitivity.as_str()), ("Buy milk", "Personal"));
+        assert_eq!(full.props, json!({"dueDate": "2026-12-04", "priority": 2}));
+        assert_eq!(task(json!({"action": "create", "name": "x"})).unwrap().props, json!({}));
+        let bad = task(json!({"action": "create", "name": " ", "due": "tomorrow", "priority": 9, "sensitivity": "Odd"}));
+        assert_eq!(bad.unwrap_err().len(), 4);
+    }
+
+    #[test]
+    fn a_weekly_repetition_matches_the_form_of_the_event() {
+        let check = |extra: Value| {
+            let mut body = json!({"name": "Class", "status": "Planned"});
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            validate_event(serde_json::from_value(body).unwrap())
+        };
+        assert_eq!(check(json!({"occurred_on": "2026-12-07", "repeat": ["2026-12-14"]})).unwrap().repeat, ["2026-12-14"]);
+        assert!(check(json!({"occurred_at": "2026-12-07T10:00:00Z", "repeat": ["2026-12-14T10:00:00Z"]})).is_ok());
+        assert!(check(json!({"occurred_at": "2026-12-07T10:00:00Z", "repeat": ["2026-12-14"]})).is_err());
+        assert!(check(json!({"occurred_on": "2026-12-07", "repeat": vec!["2026-12-14"; 52]})).is_err());
+    }
 
     #[test]
     fn a_proposed_event_names_its_inbox_item_and_is_never_a_new_version() {

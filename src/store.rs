@@ -1,8 +1,9 @@
 //! PostgreSQL queries behind login. Tables live in schema `lifeui` (see db/src/schema.ts).
 //!
 //! Every query uses `.persistent(false)`: Supabase's transaction pooler (port 6543) forbids prepared
-//! statements. All values are bound parameters, never string-built SQL.
+//! statements, and each standalone query runs in its own transaction (see `pinned`). All values are bound parameters, never string-built SQL.
 
+use crate::pinned::Pinned;
 use std::str::FromStr;
 
 use sqlx::{
@@ -110,7 +111,7 @@ pub async fn pool() -> Result<&'static PgPool, String> {
 pub async fn owner_exists(pool: &PgPool) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM lifeui.owner_credentials)")
         .persistent(false)
-        .fetch_one(pool)
+        .fetch_one(Pinned(pool))
         .await
 }
 
@@ -120,7 +121,7 @@ pub async fn create_owner(pool: &PgPool, password_hash: &str) -> Result<bool, sq
     let result = sqlx::query("INSERT INTO lifeui.owner_credentials (id, password_hash) VALUES (1, $1) ON CONFLICT (id) DO NOTHING")
         .bind(password_hash)
         .persistent(false)
-        .execute(pool)
+        .execute(Pinned(pool))
         .await?;
     Ok(result.rows_affected() == 1)
 }
@@ -128,7 +129,7 @@ pub async fn create_owner(pool: &PgPool, password_hash: &str) -> Result<bool, sq
 pub async fn owner_hash(pool: &PgPool) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar::<_, String>("SELECT password_hash FROM lifeui.owner_credentials WHERE id = 1")
         .persistent(false)
-        .fetch_optional(pool)
+        .fetch_optional(Pinned(pool))
         .await
 }
 
@@ -141,7 +142,7 @@ pub async fn lock_wait_secs(pool: &PgPool) -> Result<i64, sqlx::Error> {
          FROM lifeui.auth_throttle WHERE id = 1",
     )
     .persistent(false)
-    .fetch_optional(pool)
+    .fetch_optional(Pinned(pool))
     .await?;
     Ok(wait.unwrap_or(0))
 }
@@ -155,14 +156,14 @@ pub async fn record_failure(pool: &PgPool) -> Result<i64, sqlx::Error> {
          RETURNING failed_count",
     )
     .persistent(false)
-    .fetch_one(pool)
+    .fetch_one(Pinned(pool))
     .await?;
     let wait = auth::lockout_seconds(count);
     if wait > 0 {
         sqlx::query("UPDATE lifeui.auth_throttle SET locked_until = now() + make_interval(secs => $1) WHERE id = 1")
             .bind(wait as f64)
             .persistent(false)
-            .execute(pool)
+            .execute(Pinned(pool))
             .await?;
     }
     Ok(wait)
@@ -171,7 +172,7 @@ pub async fn record_failure(pool: &PgPool) -> Result<i64, sqlx::Error> {
 pub async fn reset_throttle(pool: &PgPool) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE lifeui.auth_throttle SET failed_count = 0, locked_until = NULL WHERE id = 1")
         .persistent(false)
-        .execute(pool)
+        .execute(Pinned(pool))
         .await?;
     Ok(())
 }
@@ -181,13 +182,13 @@ pub async fn reset_throttle(pool: &PgPool) -> Result<(), sqlx::Error> {
 pub async fn create_session(pool: &PgPool, token_hash: &str) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM lifeui.sessions WHERE expires_at <= now()")
         .persistent(false)
-        .execute(pool)
+        .execute(Pinned(pool))
         .await?;
     sqlx::query("INSERT INTO lifeui.sessions (token_hash, expires_at) VALUES ($1, now() + make_interval(secs => $2))")
         .bind(token_hash)
         .bind(auth::SESSION_TTL_SECS as f64)
         .persistent(false)
-        .execute(pool)
+        .execute(Pinned(pool))
         .await?;
     Ok(())
 }
@@ -199,7 +200,7 @@ pub async fn session_valid(pool: &PgPool, token_hash: &str) -> Result<bool, sqlx
     )
     .bind(token_hash)
     .persistent(false)
-    .fetch_optional(pool)
+    .fetch_optional(Pinned(pool))
     .await?;
     Ok(row.is_some())
 }
@@ -208,7 +209,7 @@ pub async fn delete_session(pool: &PgPool, token_hash: &str) -> Result<(), sqlx:
     sqlx::query("DELETE FROM lifeui.sessions WHERE token_hash = $1")
         .bind(token_hash)
         .persistent(false)
-        .execute(pool)
+        .execute(Pinned(pool))
         .await?;
     Ok(())
 }
@@ -216,7 +217,7 @@ pub async fn delete_session(pool: &PgPool, token_hash: &str) -> Result<(), sqlx:
 // ---------------------------------------------------------------- audit log (append-only, never holds secrets or content)
 
 /// Everything the audit log can record. Mirrors AUDIT_ACTIONS in db/src/schema.ts (a test fails on drift).
-pub const AUDIT_ACTIONS: [&str; 19] = [
+pub const AUDIT_ACTIONS: [&str; 22] = [
     "setup_ok",
     "setup_failed",
     "login_ok",
@@ -238,6 +239,11 @@ pub const AUDIT_ACTIONS: [&str; 19] = [
     "news_item_update",
     // GET /api/news found no daily briefing for today after 09:45 local time (logged once per day)
     "news_missing",
+    // a task or event hidden by the owner (soft delete) and brought back
+    "item_delete",
+    "item_restore",
+    // a to-do added in the app
+    "task_create",
 ];
 
 /// An IP address taken from a header, or None if it does not look like one (the value is stored, so it is
@@ -272,10 +278,12 @@ pub async fn audit_in(
 /// Best-effort audit record for events that are not part of a write (login, logout, reads): a failure to
 /// record is logged but never blocks the request.
 pub async fn audit(pool: &PgPool, action: &str, target: Option<&str>, ip: Option<&str>, detail: serde_json::Value) {
-    let result = match pool.acquire().await {
-        Ok(mut conn) => audit_in(&mut conn, action, target, ip, detail).await,
-        Err(e) => Err(e),
-    };
+    let result = async {
+        let mut tx = pool.begin().await?;
+        audit_in(&mut tx, action, target, ip, detail).await?;
+        tx.commit().await
+    }
+    .await;
     if let Err(e) = result {
         eprintln!("audit: could not record '{action}': {e}");
     }
@@ -291,7 +299,7 @@ pub async fn list_audit(pool: &PgPool, action: Option<&str>, limit: i64) -> Resu
     .bind(action)
     .bind(limit)
     .persistent(false)
-    .fetch_one(pool)
+    .fetch_one(Pinned(pool))
     .await?;
     Ok(serde_json::from_str(&text).unwrap_or(serde_json::Value::Null))
 }

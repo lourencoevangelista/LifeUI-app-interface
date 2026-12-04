@@ -1,7 +1,7 @@
 //! The signed-in app: timeline of events, the daily news briefing, the read-only knowledge base, and the forms
 //! that add to them (shown in a bottom sheet).
 //!
-//! Nothing is edited or deleted in place: "New version" pre-fills the form and the server stores a NEW row
+//! Nothing is edited or removed in place: Delete only hides an item (soft delete, with Undo and a Deleted list); "New version" pre-fills the form and the server stores a NEW row
 //! that supersedes the old one (the old version stays in the database). The lists below the server's
 //! validation are only convenience: the API validates everything again (domain.rs, SHACL, CHECK constraints).
 //!
@@ -22,6 +22,9 @@ extern "C" {
     /// Today's date in the browser's local time, "YYYY-MM-DD".
     #[wasm_bindgen(js_namespace = lifeui)]
     fn today() -> String;
+    /// A stored instant as "YYYY-MM-DD HH:MM" in the browser's local time, "" if invalid.
+    #[wasm_bindgen(js_namespace = lifeui)]
+    fn instant_to_local(instant: &str) -> String;
     /// Opens or closes the bottom sheet (the native <dialog id="sheet">); see public/lifeui.js.
     #[wasm_bindgen(js_namespace = lifeui)]
     fn sheet(open: bool);
@@ -33,6 +36,8 @@ extern "C" {
 // Mirrors of the Rust lists in src/domain.rs (the server rejects anything else anyway).
 const EVENT_CLASSES: [&str; 9] = ["Event", "Appointment", "Meeting", "Milestone", "Trip", "Workout", "Measurement", "Transaction", "Award"];
 const STATUSES: [&str; 5] = ["Planned", "InProgress", "Completed", "Cancelled", "Blocked"];
+/// The extra "Kind" in the add form: saved as a Task through /api/entities, not as an event.
+const TODO_KIND: &str = "To-do";
 const SENSITIVITIES: [&str; 4] = ["Public", "Personal", "Sensitive", "Secret"];
 
 pub(crate) const LOADING: &str = "Loading...";
@@ -47,12 +52,18 @@ pub(crate) fn short_time(raw: &str) -> String {
 }
 
 fn when_label(event: &Value) -> String {
-    for key in ["occurred_at", "started_at", "occurred_on"] {
-        if let Some(raw) = event[key].as_str() {
-            return short_time(raw);
-        }
-    }
-    String::from("no date")
+    local_start(event).or_else(|| event["occurred_on"].as_str().map(String::from)).unwrap_or_else(|| "no date".into())
+}
+
+/// "YYYY-MM-DD HH:MM" (local time) for an event with an hour; None for an all-day one.
+fn local_start(event: &Value) -> Option<String> {
+    let instant = ["occurred_at", "started_at"].iter().find_map(|k| event[*k].as_str())?;
+    Some(instant_to_local(instant)).filter(|local| !local.is_empty())
+}
+
+/// The "HH:MM" of an event, or "" for an all-day one.
+fn event_time(event: &Value) -> String {
+    local_start(event).and_then(|local| local.get(11..).map(String::from)).unwrap_or_default()
 }
 
 /// "InProgress" -> "In progress"
@@ -182,6 +193,102 @@ impl SheetCtl {
 
 // ------------------------------------------------------------------------------------ timeline
 
+// ------------------------------------------------------------------------------------ delete (soft) and undo
+
+/// What was just deleted, so the Undo bar can bring it back.
+#[derive(Clone, PartialEq)]
+struct Trashed {
+    /// "/api/events" or "/api/entities"
+    endpoint: &'static str,
+    iri: String,
+    name: String,
+}
+
+/// POST {"action": "delete" | "restore", "iri": ...}; the server hides or brings back the item (nothing is removed from the database).
+async fn trash_call(endpoint: &'static str, iri: &str, action: &str) -> Outcome {
+    api::post(endpoint, &json!({ "action": action, "iri": iri })).await
+}
+
+/// A Delete button that asks "Really delete?" first. On success it calls `done` so the screen can reload and show Undo.
+#[component]
+fn DeleteButton(
+    endpoint: &'static str,
+    iri: String,
+    name: String,
+    set_screen: WriteSignal<String>,
+    undo: RwSignal<Option<Trashed>>,
+    refresh: RwSignal<u32>,
+) -> impl IntoView {
+    let confirming = RwSignal::new(false);
+    let (message, set_message) = signal(String::new());
+    let label = format!("Delete: {name}");
+    let go = {
+        let (iri, name) = (iri.clone(), name.clone());
+        move |_| {
+            let (iri, name) = (iri.clone(), name.clone());
+            spawn_local(async move {
+                match trash_call(endpoint, &iri, "delete").await {
+                    Outcome::Ok(_) => {
+                        confirming.set(false);
+                        undo.set(Some(Trashed { endpoint, iri: iri.clone(), name }));
+                        refresh.update(|n| *n += 1);
+                        // the bar hides itself after a while (unless something newer replaced it)
+                        set_timeout(
+                            move || {
+                                if undo.get_untracked().is_some_and(|t| t.iri == iri) {
+                                    undo.set(None);
+                                }
+                            },
+                            Duration::from_secs(10),
+                        );
+                    }
+                    Outcome::Problems(p) => set_message.set(p.join(" ")),
+                    Outcome::LoggedOut => set_screen.set("login".into()),
+                }
+            });
+        }
+    };
+    view! {
+        <span class="del">
+            <Show when=move || !confirming.get() fallback=move || view! {
+                <button class="btn danger sm" on:click=go.clone()>"Really delete?"</button>
+                <button class="btn secondary sm" on:click=move |_| confirming.set(false)>"Cancel"</button>
+            }>
+                <button class="btn secondary sm" aria-label=label.clone() on:click=move |_| { set_message.set(String::new()); confirming.set(true); }>"Delete"</button>
+            </Show>
+            <Show when=move || !message.get().is_empty()><span class="warn">{move || message.get()}</span></Show>
+        </span>
+    }
+}
+
+/// The bar shown for a few seconds after a delete.
+#[component]
+fn UndoBar(undo: RwSignal<Option<Trashed>>, refresh: RwSignal<u32>, set_screen: WriteSignal<String>) -> impl IntoView {
+    let restore = move |_| {
+        let Some(item) = undo.get_untracked() else { return };
+        spawn_local(async move {
+            match trash_call(item.endpoint, &item.iri, "restore").await {
+                Outcome::Ok(_) => {
+                    undo.set(None);
+                    refresh.update(|n| *n += 1);
+                }
+                Outcome::Problems(_) => {}
+                Outcome::LoggedOut => set_screen.set("login".into()),
+            }
+        });
+    };
+    view! {
+        <Show when=move || undo.get().is_some()>
+            <div class="undo" role="status">
+                <span>"Deleted \u{201c}" {move || undo.get().map(|t| t.name).unwrap_or_default()} "\u{201d}."</span>
+                <button class="btn secondary sm" on:click=restore>"Undo"</button>
+            </div>
+        </Show>
+    }
+}
+
+// ------------------------------------------------------------------------------------ timeline
+
 #[component]
 fn Timeline(
     set_screen: WriteSignal<String>,
@@ -193,6 +300,7 @@ fn Timeline(
     let (status, set_status) = signal(String::from(LOADING));
     let (class, set_class) = signal(String::new());
     let (open, set_open) = signal(String::new());
+    let undo = RwSignal::new(None::<Trashed>);
 
     Effect::new(move |_| {
         refresh.track();
@@ -226,6 +334,7 @@ fn Timeline(
                 </select>
             </label>
             <ListStatus status />
+            <UndoBar undo refresh set_screen />
             <For each=move || events.get() key=|e| text(e, "id") children=move |event: Value| {
                 let id = text(&event, "id");
                 let is_open = {
@@ -238,6 +347,7 @@ fn Timeline(
                 };
                 let details = event.clone();
                 let for_edit = event.clone();
+                let (event_iri, event_name) = (text(&event, "iri"), text(&event, "name"));
                 let state = text(&event, "status");
                 view! {
                     <article class="card">
@@ -262,6 +372,7 @@ fn Timeline(
                                         sheet.show(Sheet::Event);
                                     }
                                 }>"New version"</button>
+                                <DeleteButton endpoint="/api/events" iri=event_iri.clone() name=event_name.clone() set_screen undo refresh />
                             </div>
                         </Show>
                     </article>
@@ -295,16 +406,15 @@ fn EventForm(
     let supersedes = old.as_ref().map(|e| text(e, "id")).filter(|id| !id.is_empty());
     let from_proposal = old.as_ref().map(|e| text(e, "_from_proposal")).filter(|id| !id.is_empty());
     let proposed = from_proposal.is_some();
-    let initial_date: String = {
-        let raw = old.as_ref().and_then(|e| ["occurred_on", "occurred_at", "started_at"].iter().find_map(|k| e[*k].as_str().map(String::from)));
-        raw.map(|r| r.chars().take(10).collect()).unwrap_or_else(today)
-    };
+    let initial_date: String = old.as_ref().and_then(event_day).unwrap_or_else(today);
+    // a proposal carries its time as "_time"; a saved event has it in its instant
+    let initial_time = Some(get("_time")).filter(|t| !t.is_empty()).or_else(|| old.as_ref().map(event_time)).unwrap_or_default();
 
     let class = RwSignal::new(if get("class").is_empty() { "Event".to_string() } else { get("class") });
     let name = RwSignal::new(get("name"));
     let status = RwSignal::new(if get("status").is_empty() { "Completed".to_string() } else { get("status") });
     let date = RwSignal::new(initial_date);
-    let time = RwSignal::new(get("_time"));
+    let time = RwSignal::new(initial_time);
     let sensitivity = RwSignal::new(if get("sensitivity").is_empty() { "Personal".to_string() } else { get("sensitivity") });
     let description = RwSignal::new(get("description"));
     let amount = RwSignal::new(payload("amount"));
@@ -312,12 +422,52 @@ fn EventForm(
     let metric = RwSignal::new(payload("metric"));
     let unit = RwSignal::new(payload("unit"));
     let value = RwSignal::new(payload("value"));
+    // weekly repetition: the number of times in total; empty = just once
+    let weeks = RwSignal::new(get("_weeks"));
+    // to-do only: both optional
+    let due = RwSignal::new(String::new());
+    let priority = RwSignal::new(String::new());
+    // a new version or an agent proposal is always an event, so "To-do" is only offered for a plain new item
+    let can_be_todo = supersedes.is_none() && !proposed;
+    let is_todo = move || class.get() == TODO_KIND;
     let (problems, set_problems) = signal(Vec::<String>::new());
     let (busy, set_busy) = signal(false);
     let editing = supersedes.is_some();
 
+    let save = move |endpoint: &'static str, body: Value| {
+        set_busy.set(true);
+        set_problems.set(vec![]);
+        spawn_local(async move {
+            match api::post(endpoint, &body).await {
+                Outcome::Ok(_) => {
+                    edit_event.set(None);
+                    refresh.update(|n| *n += 1);
+                    sheet.hide();
+                }
+                Outcome::Problems(p) => set_problems.set(p),
+                Outcome::LoggedOut => set_screen.set("login".into()),
+            }
+            set_busy.set(false);
+        });
+    };
+
     let submit = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
+        if is_todo() {
+            let mut body = json!({ "action": "create", "name": name.get(), "sensitivity": sensitivity.get() });
+            let note = description.get();
+            if !note.trim().is_empty() {
+                body["description"] = json!(note);
+            }
+            if !due.get().is_empty() {
+                body["due"] = json!(due.get());
+            }
+            if let Ok(level) = priority.get().parse::<u8>() {
+                body["priority"] = json!(level);
+            }
+            save("/api/entities", body);
+            return;
+        }
         let mut body = json!({
             "class": class.get(), "name": name.get(), "status": status.get(), "sensitivity": sensitivity.get(),
         });
@@ -332,6 +482,15 @@ fn EventForm(
         } else {
             set_problems.set(vec!["That date and time is not valid.".into()]);
             return;
+        }
+        let times = weeks.get().trim().to_string();
+        if supersedes.is_none() && !times.is_empty() && times != "1" {
+            let repeat = times.parse::<u32>().ok().filter(|n| (2..=52).contains(n)).and_then(|n| weekly_repeat(&date.get(), &time.get(), n));
+            let Some(repeat) = repeat else {
+                set_problems.set(vec!["Repeat weekly takes a number of times from 2 to 52.".into()]);
+                return;
+            };
+            body["repeat"] = json!(repeat);
         }
         let number = |s: String| s.trim().replace(',', ".").parse::<f64>().ok();
         match class.get().as_str() {
@@ -349,50 +508,60 @@ fn EventForm(
         if let Some(id) = &from_proposal {
             body["from_proposal"] = json!(id);
         }
-        set_busy.set(true);
-        set_problems.set(vec![]);
-        spawn_local(async move {
-            match api::post("/api/events", &body).await {
-                Outcome::Ok(_) => {
-                    edit_event.set(None);
-                    refresh.update(|n| *n += 1);
-                    sheet.hide();
-                }
-                Outcome::Problems(p) => set_problems.set(p),
-                Outcome::LoggedOut => set_screen.set("login".into()),
-            }
-            set_busy.set(false);
-        });
+        save("/api/events", body);
     };
 
     view! {
         <form on:submit=submit>
-            <h2>{if editing { "New version of an event" } else if proposed { "Add the proposed event" } else { "Add an event" }}</h2>
+            <h2>{move || if editing { "New version of an event" } else if proposed { "Add the proposed event" } else if is_todo() { "Add a to-do" } else { "Add an event" }}</h2>
             <Show when=move || proposed>
                 <p class="muted">"Prepared by the agent from your inbox. Check it, change what is wrong, then save."</p>
             </Show>
             <Show when=move || editing>
-                <p class="muted">"The old version stays in the database. Re-enter the time if it had one."</p>
+                <p class="muted">"The old version stays in the database."</p>
             </Show>
             <label>"Kind"
                 <select prop:value=move || class.get() on:change=move |ev| class.set(event_target_value(&ev))>
                     <Options items=&EVENT_CLASSES />
+                    {can_be_todo.then(|| view! { <option value=TODO_KIND>{TODO_KIND}</option> })}
                 </select>
             </label>
-            <label>"What happened"
+            <label>{move || if is_todo() { "What needs doing" } else { "What happened" }}
                 <input type="text" maxlength="200" required prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev)) />
             </label>
-            <label>"Date"
-                <input type="date" required prop:value=move || date.get() on:input=move |ev| date.set(event_target_value(&ev)) />
-            </label>
-            <label>"Time (optional)"
-                <input type="time" prop:value=move || time.get() on:input=move |ev| time.set(event_target_value(&ev)) />
-            </label>
-            <label>"Status"
-                <select prop:value=move || status.get() on:change=move |ev| status.set(event_target_value(&ev))>
-                    <Options items=&STATUSES />
-                </select>
-            </label>
+            <Show when=move || !is_todo() fallback=move || view! {
+                <label>"Due date (optional)"
+                    <input type="date" prop:value=move || due.get() on:input=move |ev| due.set(event_target_value(&ev)) />
+                </label>
+                <label>"Priority (optional)"
+                    <select prop:value=move || priority.get() on:change=move |ev| priority.set(event_target_value(&ev))>
+                        <option value="">"None"</option>
+                        <option value="1">"1 (highest)"</option>
+                        <option value="2">"2"</option>
+                        <option value="3">"3"</option>
+                        <option value="4">"4"</option>
+                        <option value="5">"5 (lowest)"</option>
+                    </select>
+                </label>
+            }>
+                <label>"Date"
+                    <input type="date" required prop:value=move || date.get() on:input=move |ev| date.set(event_target_value(&ev)) />
+                </label>
+                <label>"Time (optional)"
+                    <input type="time" prop:value=move || time.get() on:input=move |ev| time.set(event_target_value(&ev)) />
+                </label>
+                <Show when=move || !editing>
+                    <label>"Repeat weekly (times in total, optional)"
+                        <input type="number" inputmode="numeric" min="1" max="52" placeholder="Just once"
+                            prop:value=move || weeks.get() on:input=move |ev| weeks.set(event_target_value(&ev)) />
+                    </label>
+                </Show>
+                <label>"Status"
+                    <select prop:value=move || status.get() on:change=move |ev| status.set(event_target_value(&ev))>
+                        <Options items=&STATUSES />
+                    </select>
+                </label>
+            </Show>
             <Show when=move || class.get() == "Transaction">
                 <label>"Amount (negative = money out)"
                     <input type="text" inputmode="decimal" prop:value=move || amount.get() on:input=move |ev| amount.set(event_target_value(&ev)) />
@@ -656,6 +825,30 @@ fn weekday(year: i32, month: u32, day: u32) -> usize {
     (days + 3).rem_euclid(7) as usize
 }
 
+/// "2026-12-30" + 7 -> "2027-01-06"; None when the text is not a date.
+fn add_days(date: &str, days: u32) -> Option<String> {
+    let (mut year, mut month) = split_date(date)?;
+    let mut day = date.get(8..10)?.parse::<u32>().ok()? + days;
+    while day > days_in_month(year, month) {
+        day -= days_in_month(year, month);
+        month += 1;
+        if month > 12 {
+            (year, month) = (year + 1, 1);
+        }
+    }
+    Some(format!("{year:04}-{month:02}-{day:02}"))
+}
+
+/// The later occurrences of a weekly repetition, same local hour each week (so clock changes do not move it).
+fn weekly_repeat(date: &str, time: &str, weeks: u32) -> Option<Vec<String>> {
+    (1..weeks)
+        .map(|week| {
+            let day = add_days(date, week * 7)?;
+            if time.is_empty() { Some(day) } else { api::to_instant(&day, time) }
+        })
+        .collect()
+}
+
 fn split_date(date: &str) -> Option<(i32, u32)> {
     let year = date.get(0..4)?.parse().ok()?;
     let month = date.get(5..7)?.parse().ok()?;
@@ -664,7 +857,8 @@ fn split_date(date: &str) -> Option<(i32, u32)> {
 
 /// The calendar day (YYYY-MM-DD) an event belongs to.
 fn event_day(event: &Value) -> Option<String> {
-    ["occurred_on", "occurred_at", "started_at"].iter().find_map(|k| event[*k].as_str()).map(|raw| raw.chars().take(10).collect())
+    let day = event["occurred_on"].as_str().map(String::from).or_else(|| local_start(event));
+    day.map(|raw| raw.chars().take(10).collect())
 }
 
 /// The items about your focus: a name or description that contains one of `config::FOCUS_KEYWORDS`.
@@ -690,6 +884,8 @@ fn HomeTab(set_screen: WriteSignal<String>, refresh: RwSignal<u32>, open_agent: 
     let (events, set_events) = signal(Vec::<Value>::new());
     let (tasks, set_tasks) = signal(Vec::<Value>::new());
     let (topics, set_topics) = signal(Vec::<Value>::new());
+    let (trashed, set_trashed) = signal(Vec::<Value>::new());
+    let undo = RwSignal::new(None::<Trashed>);
     let (status, set_status) = signal(String::from(LOADING));
     let done = RwSignal::new(load_done());
     let start = today();
@@ -713,6 +909,17 @@ fn HomeTab(set_screen: WriteSignal<String>, refresh: RwSignal<u32>, open_agent: 
                     Outcome::LoggedOut => set_screen.set("login".into()),
                 }
             }
+            // the Deleted list: deleted events and tasks together, each remembering which endpoint restores it
+            let mut gone = Vec::new();
+            for (path, key, endpoint) in [("/api/events?deleted=1&limit=100", "events", "/api/events"), ("/api/entities?class=Task&deleted=1&limit=100", "entities", "/api/entities")] {
+                if let Outcome::Ok(data) = api::get(path).await {
+                    for mut item in data[key].as_array().cloned().unwrap_or_default() {
+                        item["endpoint"] = json!(endpoint);
+                        gone.push(item);
+                    }
+                }
+            }
+            set_trashed.set(gone);
             set_status.set(problems.join(" "));
         });
     });
@@ -786,7 +993,8 @@ fn HomeTab(set_screen: WriteSignal<String>, refresh: RwSignal<u32>, open_agent: 
 
     let day_panel = move || {
         let date = selected.get();
-        let on_day: Vec<Value> = events.get().into_iter().filter(|e| event_day(e).as_deref() == Some(date.as_str())).collect();
+        let mut on_day: Vec<Value> = events.get().into_iter().filter(|e| event_day(e).as_deref() == Some(date.as_str())).collect();
+        on_day.sort_by_key(event_time); // all-day first, then by hour
         let due: Vec<Value> = tasks.get().into_iter().filter(|t| text(t, "due") == date && is_open(t)).collect();
         let empty = on_day.is_empty() && due.is_empty();
         view! {
@@ -795,10 +1003,13 @@ fn HomeTab(set_screen: WriteSignal<String>, refresh: RwSignal<u32>, open_agent: 
                 {empty.then(|| view! { <p class="muted">"Nothing on this day."</p> })}
                 <ul class="agenda">
                     {on_day.into_iter().map(|e| view! {
-                        <li><i class="dot ev"></i><span>{text(&e, "name")}</span><span class="kind">{text(&e, "class")}</span></li>
+                        <li><i class="dot ev"></i>{Some(event_time(&e)).filter(|t| !t.is_empty()).map(|t| view! { <span class="when">{t}</span> })}
+                            <span>{text(&e, "name")}</span><span class="kind">{text(&e, "class")}</span>
+                            <DeleteButton endpoint="/api/events" iri=text(&e, "iri") name=text(&e, "name") set_screen undo refresh /></li>
                     }).collect_view()}
                     {due.into_iter().map(|t| view! {
-                        <li><i class="dot due"></i><span>{text(&t, "name")}</span><span class="kind">"due"</span></li>
+                        <li><i class="dot due"></i><span>{text(&t, "name")}</span><span class="kind">"due"</span>
+                            <DeleteButton endpoint="/api/entities" iri=text(&t, "iri") name=text(&t, "name") set_screen undo refresh /></li>
                     }).collect_view()}
                 </ul>
             </div>
@@ -812,6 +1023,7 @@ fn HomeTab(set_screen: WriteSignal<String>, refresh: RwSignal<u32>, open_agent: 
                 <span class="count">{move || open_count()}" to do"</span>
             </div>
             <ListStatus status />
+            <UndoBar undo refresh set_screen />
             <crate::news::HomeToday set_screen open_agent />
 
             <h3>"Calendar"</h3>
@@ -850,10 +1062,41 @@ fn HomeTab(set_screen: WriteSignal<String>, refresh: RwSignal<u32>, open_agent: 
                                     {(!due.is_empty()).then(|| view! { <span class="badge" class:s-Secret=overdue>{if overdue { format!("overdue {due}") } else { format!("due {due}") }}</span> })}
                                     {focus.then(|| view! { <span class="badge s-Sensitive">{crate::config::FOCUS_NAME}</span> })}
                                 </div>
+                                <DeleteButton endpoint="/api/entities" iri=iri.clone() name=text(&task, "name") set_screen undo refresh />
                             </div>
                         </article>
                     }
                 } />
+            </Show>
+
+            <Show when=move || !trashed.get().is_empty()>
+                <details class="card trash">
+                    <summary>"Deleted (" {move || trashed.get().len()} ")"</summary>
+                    <p class="muted">"Hidden everywhere, including from the agent. Restore brings an item back."</p>
+                    {move || trashed.get().into_iter().map(|item| {
+                        let endpoint: &'static str = if text(&item, "endpoint") == "/api/events" { "/api/events" } else { "/api/entities" };
+                        let (iri, name) = (text(&item, "iri"), text(&item, "name"));
+                        let restore = {
+                            let iri = iri.clone();
+                            move |_| {
+                                let iri = iri.clone();
+                                spawn_local(async move {
+                                    match trash_call(endpoint, &iri, "restore").await {
+                                        Outcome::Ok(_) => refresh.update(|n| *n += 1),
+                                        Outcome::Problems(p) => set_status.set(p.join(" ")),
+                                        Outcome::LoggedOut => set_screen.set("login".into()),
+                                    }
+                                });
+                            }
+                        };
+                        view! {
+                            <div class="trash-row">
+                                <span>{name.clone()}</span>
+                                <button class="btn secondary sm" aria-label=format!("Restore: {name}") on:click=restore>"Restore"</button>
+                            </div>
+                        }
+                    }).collect_view()}
+                </details>
             </Show>
 
             <h3>{format!("To look into: {}", crate::config::FOCUS_NAME)}</h3>
@@ -930,6 +1173,9 @@ fn proposal_event(p: &Value, inbox_id: &str) -> Option<Value> {
         body["occurred_on"] = json!(text(p, "date"));
     } else {
         body["occurred_at"] = json!(api::to_instant(&text(p, "date"), &time)?);
+    }
+    if let Some(weeks) = p["weeks"].as_u64() {
+        body["repeat"] = json!(weekly_repeat(&text(p, "date"), &time, weeks.min(52) as u32)?);
     }
     Some(body)
 }
@@ -1053,6 +1299,7 @@ fn AgentTab(
         edit_event.set(Some(json!({
             "class": text(&proposal, "class"), "name": text(&proposal, "name"), "description": text(&proposal, "description"),
             "status": "Planned", "occurred_on": text(&proposal, "date"), "_time": text(&proposal, "time"), "_from_proposal": id,
+            "_weeks": proposal["weeks"].as_u64().map(|w| w.to_string()),
         })));
         sheet.show(Sheet::Event);
     };
@@ -1189,6 +1436,7 @@ fn AgentTab(
                                     </div>
                                     <strong>{text(&proposal, "name")}</strong>
                                     <p class="when-line">{proposal_when(&proposal)}</p>
+                                    {proposal["weeks"].as_u64().map(|w| view! { <p class="when-line">{format!("Every week, {w} times")}</p> })}
                                     {(!description.is_empty()).then(|| view! { <p class="muted">{description.clone()}</p> })}
                                     {pending.then(|| view! {
                                         <div class="actions-inline">
@@ -1294,12 +1542,12 @@ pub fn Home(set_screen: WriteSignal<String>) -> impl IntoView {
             "agent" => view! { <AgentTab set_screen events_changed=refresh edit_event sheet=sheet_ctl /> }.into_any(),
             "timeline" => view! { <Timeline set_screen refresh edit_event sheet=sheet_ctl /> }.into_any(),
             "explore" => view! { <Explore set_screen /> }.into_any(),
-            _ => view! { <crate::news::NewsTab set_screen open_agent /> }.into_any(),
+            _ => view! { <crate::news::NewsTab set_screen /> }.into_any(),
         }}
         <Show when=move || matches!(tab.get(), "home" | "timeline")>
             <button class="fab" on:click=add>
                 <Icon name="plus" />
-                "Add event"
+                "Add"
             </button>
         </Show>
         <nav class="tabs" aria-label="Sections">
@@ -1310,7 +1558,7 @@ pub fn Home(set_screen: WriteSignal<String>) -> impl IntoView {
             {nav("agent", "Agent")}
         </nav>
         <dialog id="sheet" class="sheet"
-            aria-label="Event"
+            aria-label="Add"
             on:cancel=move |ev: leptos::ev::Event| { ev.prevent_default(); sheet_ctl.hide(); }
             on:click=move |ev: leptos::ev::MouseEvent| { if ev.target() == ev.current_target() { sheet_ctl.hide(); } }>
             <div class="sheet-grab" aria-hidden="true"></div>

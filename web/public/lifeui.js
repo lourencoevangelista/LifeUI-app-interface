@@ -82,6 +82,14 @@
       return isNaN(d.getTime()) ? "" : d.toISOString().replace(/\.\d{3}Z$/, "Z");
     },
 
+    // The reverse: a stored instant -> "YYYY-MM-DD HH:MM" in local time, "" if invalid.
+    instant_to_local(instant) {
+      const d = new Date(instant);
+      if (isNaN(d.getTime())) return "";
+      const p = (n) => String(n).padStart(2, "0");
+      return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+    },
+
     // Small per-device memory (ticked to-dos). Returns "" when nothing is stored or storage is blocked.
     store_get(key) {
       try { return localStorage.getItem("lifeui:" + key) || ""; } catch (e) { return ""; }

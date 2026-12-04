@@ -1,7 +1,11 @@
 use lifeui_api::{
     data::{self, EntityFilter},
-    domain::ID_BASE,
-    util::{Reply, error_reply, json_reply, method_not_allowed, pool_or_reply, query_params, require_auth, server_error, validation_reply},
+    domain::{self, ID_BASE, TaskInput},
+    trash,
+    util::{
+        Reply, check_origin, client_ip, error_reply, json_reply, method_not_allowed, pool_or_reply, query_params, read_json_max, require_auth,
+        server_error, validation_reply,
+    },
 };
 use serde_json::json;
 use vercel_runtime::{Error, Request, run, service_fn};
@@ -12,9 +16,12 @@ async fn main() -> Result<(), Error> {
 }
 
 /// The knowledge base outside events (documents, projects, tasks, courses, people, tools...).
-/// Read-only; login required.
+/// Read-only except for adding and deleting tasks; login required.
 ///   GET /api/entities                        list sorted by class then name, plus class counts.
 ///                                            Filters: class=<ClassName>, q=<part of the name>, limit (1-200, default 100)
+///                                            deleted=1 lists only the deleted ones (the Deleted list)
+///   POST /api/entities                       {"action": "create", "name", "due"?, "priority"?, "description"?, "sensitivity"?}: add a to-do
+///   POST /api/entities                       {"action": "delete" | "restore", "iri": <task iri>}: soft delete a to-do (audited)
 ///   GET /api/entities?iri=<entity iri>       one entity with its properties and relations in both directions
 async fn handler(req: Request) -> Reply {
     let pool = match pool_or_reply().await {
@@ -24,8 +31,10 @@ async fn handler(req: Request) -> Reply {
     if let Err(reply) = require_auth(&req, pool).await {
         return reply;
     }
-    if req.method().as_str() != "GET" {
-        return method_not_allowed("GET");
+    match req.method().as_str() {
+        "GET" => {}
+        "POST" => return write_task(req, pool).await,
+        _ => return method_not_allowed("GET, POST"),
     }
     let params = query_params(&req);
 
@@ -65,11 +74,37 @@ async fn handler(req: Request) -> Reply {
     if !problems.is_empty() {
         return validation_reply(problems);
     }
-    match data::list_entities(pool, &EntityFilter { class, q, limit }).await {
+    match data::list_entities(pool, &EntityFilter { class, q, limit, deleted: params.get("deleted").is_some_and(|v| v == "1" || v == "true") }).await {
         Ok(found) => {
             let count = found["entities"].as_array().map_or(0, Vec::len);
             json_reply(200, json!({ "ok": true, "count": count, "entities": found["entities"], "classes": found["classes"] }))
         }
         Err(e) => server_error("entity list", e),
+    }
+}
+
+async fn write_task(req: Request, pool: &sqlx::PgPool) -> Reply {
+    if let Some(reply) = check_origin(&req) {
+        return reply;
+    }
+    let ip = client_ip(&req);
+    let body: serde_json::Value = match read_json_max(req, 16 * 1024).await {
+        Ok(body) => body,
+        Err(message) => return error_reply(400, message),
+    };
+    if body.get("action").and_then(|a| a.as_str()) != Some("create") {
+        return trash::handle(pool, "task", body, ip.as_deref()).await;
+    }
+    let input: TaskInput = match serde_json::from_value(body) {
+        Ok(input) => input,
+        Err(_) => return error_reply(400, "Request body must be valid JSON with the expected fields."),
+    };
+    let task = match domain::validate_task(input) {
+        Ok(task) => task,
+        Err(problems) => return validation_reply(problems),
+    };
+    match data::create_task(pool, &task, ip.as_deref()).await {
+        Ok(created) => json_reply(201, json!({ "ok": true, "entity": created })),
+        Err(e) => server_error("task create", e),
     }
 }

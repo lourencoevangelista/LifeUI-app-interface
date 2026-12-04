@@ -457,3 +457,15 @@ dialog.sheet.dragging::backdrop { transition: none; }
 .feedback summary { cursor: pointer; font-weight: 600; }
 .views { margin-bottom: 0.25rem; }
 .news-foot code { font-size: 0.7rem; }
+
+/* soft delete: confirm button, undo bar, Deleted list */
+.del { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-top: 0.25rem; }
+.btn.danger { color: hsl(var(--background)); background: hsl(var(--destructive)); border-color: transparent; }
+.undo {
+  position: sticky; top: 0.5rem; z-index: 5; display: flex; align-items: center; justify-content: space-between; gap: 0.75rem;
+  margin: 0.5rem 0; padding: 0.5rem 0.75rem; border: 1px solid hsl(var(--border)); border-radius: var(--radius, 0.5rem);
+  background: hsl(var(--card)); color: hsl(var(--card-foreground, var(--foreground))); box-shadow: 0 2px 8px hsl(0 0% 0% / 0.15);
+}
+.agenda li .del { margin: 0 0 0 auto; }
+.trash summary { cursor: pointer; font-weight: 600; }
+.trash-row { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.375rem 0; }

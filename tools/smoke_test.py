@@ -284,6 +284,7 @@ def check_auth_flow(pg: LocalPostgres) -> None:
 
     check_domain_flow(pg, new_token)
     check_entities_flow(pg, new_token)
+    check_delete_flow(pg, new_token)
     check_audit_flow(pg, new_token)
     check_agent_flow(pg, new_token)
     check_runner_flow(pg, new_token)
@@ -395,6 +396,12 @@ def check_agent_runner_script(pg: LocalPostgres, token: str) -> None:
     check(api("POST", "/api/events", {**proposed, "from_proposal": gid}, cookie=token)[0] == 409, "a dismissed proposal cannot be added (409)")
     p2 = pg.psql("UPDATE lifeui.agent_inbox SET proposal = NULL WHERE id = '" + gid + "'", check_ok=False)
     check(p2.returncode != 0, "the database keeps a proposal and its status together (CHECK)")
+
+    weekly = {"class": "Meeting", "name": "Weekly class", "status": "Planned", "occurred_at": "2030-03-04T10:00:00Z", "repeat": ["2030-03-11T10:00:00Z", "2030-03-18T10:00:00Z"]}
+    s, _, _, _ = api("POST", "/api/events", weekly, cookie=token)
+    check(s == 201 and sql("SELECT string_agg(to_char(occurred_at AT TIME ZONE 'UTC', 'DD HH24:MI'), ',' ORDER BY occurred_at) FROM lifeui.events WHERE name = 'Weekly class'") == "04 10:00,11 10:00,18 10:00",
+          "a weekly event creates one event per week", str(s))
+    check(sql("SELECT count(*) FROM lifeui.audit_log a JOIN lifeui.events e ON e.id::text = a.target WHERE e.name = 'Weekly class' AND a.action = 'event_create'") == "3", "each occurrence is audited")
 
     p = go("--where", "cloud", "--slot", "midday")
     check(p.returncode == 0 and sql("SELECT status FROM lifeui.agent_runs ORDER BY started_at DESC LIMIT 1") == "skipped" and sql("SELECT count(*) FROM lifeui.agent_messages") == str(int(before) + 2),
@@ -841,6 +848,74 @@ def check_news_phase6(pg: LocalPostgres, token: str, bearer: dict, fixture: dict
     check(d["briefing"]["type"] == "daily" and len(d["briefing"]["items"]) == len(daily["items"]), "the daily briefing keeps all its items")
 
 
+def check_delete_flow(pg: LocalPostgres, token: str) -> None:
+    """Soft delete of events and tasks: hidden everywhere, restorable, audited, survives an import-style refresh."""
+    base = "https://lifeui.example/id/"
+    onto = "https://lifeui.example/ontology#"
+    sql = lambda q: pg.psql(q).stdout.strip()
+    s, _, d, _ = api("POST", "/api/events", {"class": "Appointment", "name": "Deletable", "status": "Planned", "occurred_at": "2030-02-01T10:00:00Z"}, cookie=token)
+    ev = (d or {}).get("event", {})
+    check(s == 201 and ev.get("iri"), "delete test: an event to delete exists", str(s))
+    task = f"{base}task-delete-me"
+    pg.psql(f"INSERT INTO lifeui.entities (iri, class_iri, name, props) VALUES ('{task}', '{onto}Task', 'Delete me', '{{}}'), ('{base}course-keep', '{onto}Course', 'Keep', '{{}}')")
+
+    def listed(path, key, iri) -> bool:
+        return any(e.get("iri") == iri for e in api("GET", path, cookie=token)[2].get(key, []))
+
+    # --- guards
+    check(api("POST", "/api/events", {"action": "delete", "iri": ev["iri"]})[0] == 401, "delete needs a session (401)")
+    check(api("POST", "/api/events", {"action": "delete", "iri": ev["iri"]}, cookie=token,
+              headers={"Origin": "https://evil.example", "Host": f"127.0.0.1:{PORT_WEB}"})[0] == 403, "a cross-site delete is refused (403)")
+    check(api("POST", "/api/events", {"action": "purge", "iri": ev["iri"]}, cookie=token)[0] == 400, "an unknown action is refused (400)")
+    check(api("POST", "/api/events", {"action": "delete", "iri": "https://evil.example/x"}, cookie=token)[0] == 400, "a foreign identifier is refused (400)")
+    check(api("POST", "/api/events", {"action": "delete", "iri": f"{base}event-nope"}, cookie=token)[0] == 404, "an unknown event answers 404")
+    check(api("POST", "/api/entities", {"action": "delete", "iri": f"{base}course-keep"}, cookie=token)[0] == 404, "only tasks can be deleted through /api/entities (404 for a course)")
+    check(api("POST", "/api/events", {"action": "delete", "iri": task}, cookie=token)[0] == 404, "a task iri is not an event (404)")
+
+    # --- add a to-do from the app
+    add = {"action": "create", "name": "Added in app", "due": "2030-02-03", "priority": 2}
+    check(api("POST", "/api/entities", add)[0] == 401, "adding a to-do needs a session (401)")
+    check(api("POST", "/api/entities", {**add, "priority": 9}, cookie=token)[0] == 400, "a priority outside 1-5 is refused (400)")
+    s, _, d, _ = api("POST", "/api/entities", add, cookie=token)
+    new_iri = (d or {}).get("entity", {}).get("iri", "")
+    check(s == 201 and listed("/api/entities?class=Task", "entities", new_iri), "an added to-do is listed", str(s))
+    check(sql(f"SELECT status || '|' || origin || '|' || (props->>'dueDate') || '|' || (props->>'priority') FROM lifeui.entities WHERE iri = '{new_iri}'") == "Planned|app|2030-02-03|2",
+          "it is stored as a Planned app task with its due date and priority")
+    check(sql(f"SELECT count(*) FROM lifeui.audit_log WHERE action = 'task_create' AND target = '{new_iri}'") == "1", "adding a to-do is audited")
+    pg.psql(f"DELETE FROM lifeui.entities WHERE iri = '{new_iri}'")
+
+    # --- delete hides, keeps the row, audits once
+    events_before = sql("SELECT count(*) FROM lifeui.events")
+    s, _, d, _ = api("POST", "/api/events", {"action": "delete", "iri": ev["iri"]}, cookie=token)
+    check(s == 200 and d.get("deleted") is True, "deleting an event answers 200", str(s))
+    check(not listed("/api/events?limit=200", "events", ev["iri"]), "a deleted event leaves the timeline")
+    check(listed("/api/events?deleted=1&limit=200", "events", ev["iri"]), "it shows in the Deleted list")
+    check(sql("SELECT count(*) FROM lifeui.events") == events_before, "the event row is still in the database (soft delete)")
+    api("POST", "/api/events", {"action": "delete", "iri": ev["iri"]}, cookie=token)
+    check(sql(f"SELECT count(*) FROM lifeui.audit_log WHERE action = 'item_delete' AND target = '{ev['iri']}'") == "1", "deleting twice is audited once")
+    task_count = lambda: next((c["count"] for c in api("GET", "/api/entities", cookie=token)[2].get("classes", []) if c["class"] == "Task"), 0)
+    tasks_before = task_count()
+    s, _, d, _ = api("POST", "/api/entities", {"action": "delete", "iri": task}, cookie=token)
+    check(s == 200 and not listed("/api/entities?class=Task", "entities", task) and listed("/api/entities?class=Task&deleted=1", "entities", task), "a deleted task leaves the to-do list and shows as deleted", str(s))
+    check(task_count() == tasks_before - 1, "class counts ignore deleted tasks", f"{tasks_before} -> {task_count()}")
+
+    # --- an import refreshes entity rows (delete + insert); the deletion must survive it
+    pg.psql(f"DELETE FROM lifeui.entities WHERE iri = '{task}'; INSERT INTO lifeui.entities (iri, class_iri, name, props) VALUES ('{task}', '{onto}Task', 'Delete me', '{{}}')")
+    check(not listed("/api/entities?class=Task", "entities", task), "a re-import does not bring a deleted task back")
+
+    # --- restore
+    s, _, d, _ = api("POST", "/api/entities", {"action": "restore", "iri": task}, cookie=token)
+    check(s == 200 and d.get("deleted") is False and listed("/api/entities?class=Task", "entities", task), "restoring a task brings it back", str(s))
+    api("POST", "/api/events", {"action": "restore", "iri": ev["iri"]}, cookie=token)
+    check(listed("/api/events?limit=200", "events", ev["iri"]) and sql("SELECT count(*) FROM lifeui.deleted_items") == "0", "restoring an event brings it back")
+    check(sql("SELECT count(*) FROM lifeui.audit_log WHERE action = 'item_restore'") == "2", "restores are audited")
+
+    # --- an old version of an event cannot be deleted; deleting the current one is enough
+    s, _, d, _ = api("POST", "/api/events", {"class": "Appointment", "name": "Deletable v2", "status": "Planned", "occurred_at": "2030-02-01T11:00:00Z", "supersedes": ev["id"]}, cookie=token)
+    check(api("POST", "/api/events", {"action": "delete", "iri": ev["iri"]}, cookie=token)[0] == 404, "an old version of an event cannot be deleted (404)")
+    check(s == 201 and api("POST", "/api/events", {"action": "delete", "iri": d["event"]["iri"]}, cookie=token)[0] == 200, "the current version can")
+
+
 def check_entities_flow(pg: LocalPostgres, token: str) -> None:
     """The read-only knowledge-base endpoint behind the Explore tab: /api/entities."""
     base = "https://lifeui.example/id/"
@@ -859,7 +934,7 @@ def check_entities_flow(pg: LocalPostgres, token: str) -> None:
     s, _, _, _ = api("GET", "/api/entities", cookie="forged-token-value")
     check(s == 401, "a forged cookie cannot read entities (401)", str(s))
     s, _, _, _ = api("POST", "/api/entities", {"name": "x"}, cookie=token)
-    check(s == 405, "POST /api/entities is refused (405): the endpoint is read-only", str(s))
+    check(s == 400, "POST /api/entities only takes delete/restore: anything else is refused (400)", str(s))
 
     # --- empty state
     s, d = ents()

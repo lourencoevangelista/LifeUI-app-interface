@@ -177,6 +177,18 @@ def main() -> int:
         check(b.wait("document.querySelector('#count-timeline number-flow') && document.querySelector('#count-timeline number-flow').value === 1"),
               "the Timeline counter is an animated number and shows 1 event")
 
+        # --- an event with an hour keeps it on the timeline, and a new version starts with it
+        b.js("$t('button.fab').click()")
+        b.wait("document.querySelector('form h2')")
+        b.js("(() => { $fill($field('What happened'), 'Timed'); $fill($field('Time'), '19:45'); $submit(); })()")
+        check(b.wait("[...document.querySelectorAll('.card')].some(c => c.textContent.includes('Timed') && c.querySelector('.when').textContent.endsWith('19:45'))"), "the timeline shows the hour that was typed")
+        b.js("[...document.querySelectorAll('.card')].find(c => c.textContent.includes('Timed')).querySelector('.row').click()")
+        b.wait("$t('button', 'New version')")
+        b.js("$t('button', 'New version').click()")
+        check(b.wait("document.querySelector('form h2') && $field('Time').value === '19:45'"), "a new version is pre-filled with the hour")
+        b.js("$t('#sheet button', 'Cancel').click()")
+        b.wait("!document.querySelector('#sheet form')")
+
         # --- server-side validation message for a Transaction without amount
         b.js("$t('button.fab').click()")
         b.wait("document.querySelector('form h2')")
@@ -184,6 +196,18 @@ def main() -> int:
         check(b.wait("document.querySelector('.problems li') && document.body.textContent.includes('amount')"), "server validation message (Transaction needs amount) is shown")
         b.js("(() => { $fill($field('Amount'), '-2,50'); $fill($field('Currency'), 'eur'); $submit(); })()")
         check(b.wait("[...document.querySelectorAll('.card strong')].some(e => e.textContent === 'Coffee')"), "Transaction with amount and currency is accepted")
+
+        # --- add a to-do from the same form, then see it on Home
+        b.js("$t('button.fab').click()")
+        b.wait("document.querySelector('form h2')")
+        b.js("$fill($field('Kind'), 'To-do')")
+        check(b.wait("document.querySelector('form h2').textContent === 'Add a to-do'"), "choosing the To-do kind switches the form")
+        b.js("(() => { $fill($field('What needs doing'), 'Water plants'); $submit(); })()")
+        b.wait("!document.querySelector('#sheet form')")
+        b.js("$t('button.tab', 'Home').click()")
+        check(b.wait("[...document.querySelectorAll('.todo strong')].some(e => e.textContent === 'Water plants')"), "the new to-do is listed on Home")
+        b.js("$t('button.tab', 'Timeline').click()")
+        b.wait("document.querySelector('section select')")
 
         # --- filter
         b.js("(() => { const s = document.querySelector('section select'); $fill(s, 'Transaction'); })()")

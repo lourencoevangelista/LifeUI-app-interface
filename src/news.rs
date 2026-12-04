@@ -18,6 +18,7 @@
 //! "Local time" is the owner's time zone: the LIFEUI_TIMEZONE environment variable (an IANA name such as
 //! America/New_York; default UTC), see `time_zone()`.
 
+use crate::pinned::Pinned;
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::PgPool;
@@ -412,7 +413,7 @@ pub async fn briefing(pool: &PgPool, date: Option<&str>, kind: &str) -> Result<V
     .bind(date)
     .bind(kind)
     .persistent(false)
-    .fetch_optional(pool)
+    .fetch_optional(Pinned(pool))
     .await?;
     Ok(text.map(json).unwrap_or(Value::Null))
 }
@@ -425,7 +426,7 @@ pub async fn dates(pool: &PgPool, kind: &str) -> Result<Value, sqlx::Error> {
     )
     .bind(kind)
     .persistent(false)
-    .fetch_one(pool)
+    .fetch_one(Pinned(pool))
     .await?;
     Ok(json(text))
 }
@@ -510,13 +511,14 @@ pub async fn today(pool: &PgPool, ip: Option<&str>) -> Result<Value, sqlx::Error
                         ORDER BY coalesce(e.occurred_at, e.started_at, e.occurred_on::timestamptz)), '[]'::jsonb) \
                       FROM lifeui.events e \
                       WHERE e.superseded_by IS NULL AND e.sensitivity IN ('Public', 'Personal') \
+                        AND NOT EXISTS (SELECT 1 FROM lifeui.deleted_items d WHERE d.iri = e.iri) \
                         AND coalesce((coalesce(e.occurred_at, e.started_at) AT TIME ZONE '{tz}')::date, e.occurred_on) = d.day), \
            'missing', d.late AND NOT EXISTS (SELECT 1 FROM lifeui.news_briefings b WHERE b.type = 'daily' AND b.date = d.day) \
          )::text FROM d"
     ))
     .bind(MISSING_AFTER)
     .persistent(false)
-    .fetch_one(pool)
+    .fetch_one(Pinned(pool))
     .await?;
     let value = json(text);
     if value["missing"].as_bool() == Some(true) {
@@ -524,7 +526,7 @@ pub async fn today(pool: &PgPool, ip: Option<&str>) -> Result<Value, sqlx::Error
         let logged: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM lifeui.audit_log WHERE action = 'news_missing' AND target = $1)")
             .bind(&day)
             .persistent(false)
-            .fetch_one(pool)
+            .fetch_one(Pinned(pool))
             .await?;
         if !logged {
             store::audit(pool, "news_missing", Some(&day), ip, serde_json::json!({ "after": MISSING_AFTER })).await;
@@ -548,7 +550,7 @@ pub async fn signals(pool: &PgPool, days: i32) -> Result<Value, sqlx::Error> {
     ))
     .bind(days)
     .persistent(false)
-    .fetch_one(pool)
+    .fetch_one(Pinned(pool))
     .await?;
     Ok(json(text))
 }
@@ -585,7 +587,7 @@ pub async fn stay_awake(pool: &PgPool) -> Result<Value, sqlx::Error> {
            'tonight', coalesce((SELECT stay_awake_on = {local_today} FROM lifeui.agent_settings WHERE id = 1), false))::text"
     ))
     .persistent(false)
-    .fetch_one(pool)
+    .fetch_one(Pinned(pool))
     .await?;
     Ok(json(text))
 }
